@@ -7,7 +7,7 @@
 
 The project rehearses the work of an analyst on administrative health data, from raw claims to a documented cohort and to models for repeated events, in **R and SAS**, with the two implementations checked against each other. The analysis design follows studies of opioid agonist treatment after release from correctional facilities in British Columbia (Palis *et al.*, 2022): an exit from an institution as the unit of analysis, an exposure in a short window after it, outcomes counted afterwards, and several exits per person. Here, the exit is a hospital discharge.
 
-**Methods note:** [`docs/Methods_note.pdf`](docs/Methods_note.pdf)
+**Methods note:** [`methods_note.pdf`](methods_note.pdf)
 
 ---
 
