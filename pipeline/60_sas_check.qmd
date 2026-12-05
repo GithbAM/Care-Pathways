@@ -1,0 +1,126 @@
+---
+title: "SAS port and R = SAS check"
+description: "The cohort and models rebuilt in SAS from the common-model tables, and compared with the R results step by step, row by row and estimate by estimate."
+---
+
+The SAS programs in `sas/` rebuild the [cohort](40_cohort.qmd) and the [models](50_models.qmd) from the same common-model tables, written
+independently of the R code: DATA steps with BY-group processing for the episodes, PROC SQL for the windows, PROC GENMOD and PROC PHREG for the models.
+This page compares the two implementations.
+
+## Running the SAS port
+
+From the project root, once the R pages 30 to 50 have been rendered:
+
+```sh
+mkdir -p data/sas
+sas -sysin sas/run_all.sas -log data/sas/run_all.log -print data/sas/run_all.lst
+quarto render pipeline/60_sas_check.qmd
+```
+
+```{r}
+#| label: load
+cd  <- CONFIG$cohort_dir
+kbl <- function(x, digits = 3) knitr::kable(x, format.args = list(big.mark = ","), digits = digits)
+# Identifiers stay character; SAS may write missing numbers as "." or "".
+read_out <- function(f) {
+  path <- file.path(cd, f)
+  ids  <- intersect(c("episode_id", "person_id"), names(fread(path, nrows = 0L)))
+  if (length(ids)) {
+    fread(path, na.strings = c("", "NA", "."), colClasses = list(character = ids))
+  } else {
+    fread(path, na.strings = c("", "NA", "."))
+  }
+}
+needed <- c("flow_r.csv", "flow_sas.csv", "cohort_index.csv.gz", "cohort_index_sas.csv",
+            "estimates_r.csv", "estimates_sas.csv")
+missing_files <- needed[!file.exists(file.path(cd, needed))]
+if (length(missing_files)) stop("Missing outputs: ", paste(missing_files, collapse = ", "))
+```
+
+## Flow of index discharges
+
+```{r}
+#| label: flow
+fr <- read_out("flow_r.csv")
+fs <- read_out("flow_sas.csv")
+n  <- max(nrow(fr), nrow(fs))
+flow_cmp <- data.table(
+  step        = c(fr$step, rep(NA_character_, n - nrow(fr))),
+  r_index     = c(fr$n_index, rep(NA, n - nrow(fr))),
+  sas_index   = c(fs$n_index, rep(NA, n - nrow(fs))),
+  r_persons   = c(fr$n_persons, rep(NA, n - nrow(fr))),
+  sas_persons = c(fs$n_persons, rep(NA, n - nrow(fs))))
+flow_cmp[, same := r_index == sas_index & r_persons == sas_persons]
+kbl(flow_cmp)
+```
+
+## Cohort, row by row
+
+Logical columns (TRUE/FALSE in R, 1/0 in SAS) are compared as 0/1, dates as ISO strings, numbers with a tolerance of 1e-9.
+
+```{r}
+#| label: cohort
+r_coh <- read_out("cohort_index.csv.gz")
+s_coh <- read_out("cohort_index_sas.csv")
+normalize <- function(dt) {
+  for (v in names(dt)) {
+    x <- dt[[v]]
+    if (is.logical(x)) set(dt, j = v, value = as.integer(x))
+    if (grepl("_date$", v)) set(dt, j = v, value = as.character(x))
+  }
+  dt
+}
+r_coh <- normalize(r_coh); s_coh <- normalize(s_coh)
+
+only_r   <- setdiff(r_coh$episode_id, s_coh$episode_id)
+only_sas <- setdiff(s_coh$episode_id, r_coh$episode_id)
+kbl(data.table(r_rows = nrow(r_coh), sas_rows = nrow(s_coh),
+               only_in_r = length(only_r), only_in_sas = length(only_sas),
+               columns_r = ncol(r_coh), columns_sas = ncol(s_coh),
+               columns_not_in_both = length(union(setdiff(names(r_coh), names(s_coh)),
+                                                  setdiff(names(s_coh), names(r_coh))))))
+
+m <- merge(r_coh, s_coh, by = "episode_id", suffixes = c(".r", ".s"))
+cols <- setdiff(intersect(names(r_coh), names(s_coh)), "episode_id")
+col_cmp <- rbindlist(lapply(cols, function(v) {
+  a <- m[[paste0(v, ".r")]]; b <- m[[paste0(v, ".s")]]
+  same <- if (is.numeric(a) && is.numeric(b)) {
+    (is.na(a) & is.na(b)) | (!is.na(a) & !is.na(b) & abs(a - b) < 1e-9)
+  } else {
+    (is.na(a) & is.na(b)) | (!is.na(a) & !is.na(b) & as.character(a) == as.character(b))
+  }
+  data.table(column = v, mismatches = sum(!same))
+}))
+kbl(col_cmp[mismatches > 0])
+```
+
+Columns compared: `r length(cols)`; columns with at least one mismatch: `r sum(col_cmp$mismatches > 0)`.
+
+## Estimates
+
+Expected agreement: identical cohorts give identical data, so the independence GEE (the logistic-regression estimating equations) and the Cox model (same partial likelihood with Efron ties, same Lin–Wei sandwich variance) should agree to numerical precision. The exchangeable GEE may differ slightly: geepack and PROC GENMOD estimate the working correlation with different moment estimators.
+
+```{r}
+#| label: estimates
+er <- read_out("estimates_r.csv")
+es <- read_out("estimates_sas.csv")
+est_cmp <- merge(er[, .(model, coef_r = coef, se_r = se)],
+                 es[, .(model, coef_sas = coef, se_sas = se)],
+                 by = "model", sort = FALSE, all = TRUE)
+est_cmp[, `:=`(coef_diff = coef_sas - coef_r, se_diff = se_sas - se_r)]
+kbl(est_cmp, digits = 6)
+```
+
+## SAS programs
+
+```{r}
+#| label: sas-code
+#| echo: false
+#| results: asis
+fence <- strrep("\x60", 3)
+for (f in c("run_all.sas", "00_setup.sas", "10_import_cm.sas", "40_cohort.sas", "50_models.sas")) {
+  cat("\n### `", f, "`\n\n", fence, "sas\n",
+      paste(readLines(file.path(ROOT, "sas", f), warn = FALSE), collapse = "\n"),
+      "\n", fence, "\n", sep = "")
+}
+```

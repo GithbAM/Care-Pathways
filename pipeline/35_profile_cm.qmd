@@ -1,0 +1,116 @@
+---
+title: "Profile of the common model"
+description: "Checks on the built tables that decide cohort-design choices: date precision, events after death, odd codes, days' supply, lookback."
+---
+
+The adapter's QC log counts what each rule changed. This page looks at the built tables from the angle of the cohort layer: what precision the dates have, whether events follow deaths, which codes do not look like ICD-9-CM, and how much history precedes a possible index stay.
+
+```{r}
+#| label: load
+cm     <- CONFIG$cm_dir
+person <- read_cm(cm, "cm_person")
+stay   <- read_cm(cm, "cm_stay")
+rx     <- read_cm(cm, "cm_dispensing",
+                  select = c("person_id", "dispense_date", "drug_code", "days_supply"))
+deaths <- person[!is.na(death_date), .(person_id, death_date)]
+kbl <- function(x) knitr::kable(x, format.args = list(big.mark = ","), digits = 3)
+```
+
+## Date precision
+
+Share of dates falling on the 1st of the month: about 0.03 for dates recorded to the day, 1 for dates recorded to the month. Month-level dates bound the timing of any outcome built on them (e.g. death within 30 days of discharge).
+
+```{r}
+#| label: date-precision
+day1 <- function(x, label) {
+  x <- x[!is.na(x)]
+  data.table(date = label, n = length(x), share_day_1 = mean(mday(x) == 1L))
+}
+kbl(rbindlist(list(
+  day1(person$birth_date,  "birth_date"),
+  day1(person$death_date,  "death_date"),
+  day1(stay$admit_date,    "admit_date"),
+  day1(stay$discharge_date, "discharge_date"),
+  day1(rx$dispense_date,   "dispense_date")
+)))
+```
+
+## Events after death
+
+```{r}
+#| label: after-death
+after_death <- function(dt, date_col, label) {
+  j <- dt[deaths, on = "person_id", nomatch = NULL]
+  late <- which(j[[date_col]] > j$death_date)
+  data.table(event = label, n_rows = length(late), n_persons = uniqueN(j$person_id[late]))
+}
+dx_dates <- read_cm(cm, "cm_diagnosis", select = c("person_id", "setting", "start_date"))
+kbl(rbindlist(list(
+  after_death(stay, "admit_date", "stay admitted after death"),
+  after_death(rx, "dispense_date", "dispensing after death"),
+  after_death(dx_dates[setting == "outpatient"], "start_date", "outpatient claim after death"),
+  after_death(dx_dates[setting == "carrier"], "start_date", "carrier claim after death")
+)))
+```
+
+Persons who died: `r format(nrow(deaths), big.mark = ",")`.
+
+## History before a stay
+
+Data start on 2008-01-01, so an early stay has little or no history for a case definition (e.g. treated diabetes in the year before the stay).
+
+```{r}
+#| label: lookback
+stay[, .(n_stays = .N,
+         admitted_before_2008 = sum(admit_date < as.IDate("2008-01-01")),
+         persons = uniqueN(person_id)),
+     by = .(discharge_year = year(discharge_date))][order(discharge_year)] |> kbl()
+```
+
+## Codes that do not look like ICD-9-CM
+
+```{r}
+#| label: odd-codes
+dx_codes <- read_cm(cm, "cm_diagnosis", select = c("setting", "code"))
+odd <- dx_codes[!is_icd9_shaped(code), .N, by = .(setting, code)][order(-N)]
+kbl(head(odd, 20))
+rm(dx_codes, dx_dates); invisible(gc())
+```
+
+Distinct odd values: `r nrow(odd)`.
+
+## Drug codes and days' supply
+
+```{r}
+#| label: ndc
+pde_path <- desynpuf_paths(CONFIG$raw_csv_dir, CONFIG$sample, CONFIG$years)$pde
+raw_ndc  <- read_source_csv(pde_path, select = "PROD_SRVC_ID")
+kbl(raw_ndc[!is.na(PROD_SRVC_ID) & !grepl("[0-9]", PROD_SRVC_ID), .N, by = PROD_SRVC_ID])
+rm(raw_ndc); invisible(gc())
+```
+
+```{r}
+#| label: days-supply
+kbl(rx[, .(n = .N,
+           missing = sum(is.na(days_supply)),
+           zero = sum(days_supply == 0L, na.rm = TRUE),
+           median = as.numeric(median(days_supply, na.rm = TRUE)),
+           p99 = as.numeric(quantile(days_supply, 0.99, na.rm = TRUE)),
+           max = max(days_supply, na.rm = TRUE))])
+kbl(head(rx[, .N, by = days_supply][order(-N)], 10))
+```
+
+## Carrier files A and B
+
+If no person appears in both files, the split is by person and each file can be processed on its own for person-level measures.
+
+```{r}
+#| label: carrier-split
+car_ids <- function(part) {
+  unique(fread(file.path(cm, "cm_diagnosis", sprintf("part-carrier-%s.csv.gz", part)),
+               select = "person_id", colClasses = "character")$person_id)
+}
+a <- car_ids("A"); b <- car_ids("B")
+kbl(data.table(persons_A = length(a), persons_B = length(b),
+               in_both = length(intersect(a, b)), union = length(union(a, b))))
+```

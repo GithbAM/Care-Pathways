@@ -1,0 +1,235 @@
+---
+title: "Shared helpers"
+description: "Parsing, code normalization, I/O and quality-control log, used by every adapter and by the cohort layer."
+---
+
+Other pages load these functions with `source_qmd()` (defined in `_common.qmd`).
+Chunks marked `purl: false` are examples: they run when this page is rendered,
+not when the functions are loaded elsewhere.
+
+```{r}
+#| label: packages
+suppressPackageStartupMessages(library(data.table))
+
+log_msg <- function(...) {
+  cat(format(Sys.time(), "%H:%M:%S"), "|", ..., "\n", sep = " ")
+}
+```
+
+## Dates
+
+DE-SynPUF stores dates as `YYYYMMDD`. Empty strings, `"0"` and `NA` become missing.
+
+```{r}
+#| label: dates
+parse_yyyymmdd <- function(x) {
+  x <- trimws(as.character(x))
+  x[x %in% c("", "0", "NA")] <- NA_character_
+  as.IDate(x, format = "%Y%m%d")
+}
+```
+
+```{r}
+#| label: dates-example
+#| purl: false
+parse_yyyymmdd(c("20090301", "", "0", NA))
+```
+
+## Group-safe summaries
+
+`min()` and `max()` return `-Inf`/`Inf` with a warning on an empty group. These
+versions return a missing value of the right class instead, so that grouped
+results keep one type across groups.
+
+```{r}
+#| label: summaries
+min_or_na <- function(x) {
+  x <- x[!is.na(x)]
+  if (length(x)) min(x) else x[NA_integer_]
+}
+max_or_na <- function(x) {
+  x <- x[!is.na(x)]
+  if (length(x)) max(x) else x[NA_integer_]
+}
+last_non_na <- function(x) {
+  x <- x[!is.na(x)]
+  if (length(x)) x[length(x)] else x[NA_integer_]
+}
+```
+
+## Codes
+
+ICD-9-CM diagnosis codes: separators removed, upper case. Leading zeros are
+kept because every column is read as character. `is_icd9_shaped()` is used for
+quality checks only: values that do not match (e.g. `"OTHER"`) are kept and counted.
+
+NDC drug codes are stored with 11 digits. Shorter codes are left-padded with
+zeros; this is exact only for one of the 10-digit NDC layouts, so the adapter
+counts padded codes in its quality log.
+
+```{r}
+#| label: codes
+normalize_icd9 <- function(x) {
+  x <- toupper(gsub("[^A-Za-z0-9]", "", as.character(x)))
+  x[is.na(x) | x == ""] <- NA_character_
+  x
+}
+
+is_icd9_shaped <- function(code) {
+  grepl("^([0-9]{3,5}|V[0-9]{2,4}|E[0-9]{3,4})$", code)
+}
+
+normalize_ndc <- function(x) {
+  x <- gsub("[^0-9]", "", as.character(x))
+  x[is.na(x) | x == ""] <- NA_character_
+  short <- !is.na(x) & nchar(x) < 11L
+  x[short] <- paste0(strrep("0", 11L - nchar(x[short])), x[short])
+  x
+}
+
+# TRUE where `code` starts with any of `prefixes` (NA codes give FALSE).
+has_prefix <- function(code, prefixes) {
+  hit <- Reduce(`|`, lapply(prefixes, function(p) startsWith(code, p)))
+  hit[is.na(hit)] <- FALSE
+  hit
+}
+```
+
+```{r}
+#| label: codes-example
+#| purl: false
+normalize_icd9(c("250.00", "V58.69", "042", " 4019 ", ""))
+is_icd9_shaped(c("25000", "V5869", "042", "OTHER"))
+normalize_ndc(c("1234567890", "00093-7214-01", "55111012205"))
+```
+
+## Reading and writing
+
+Source files are read with every column as character, which protects leading
+zeros in codes and identifiers. A missing column stops the run with its name.
+
+Common-model tables are gzip-compressed CSV files with ISO dates. A table is
+either one file (`<table>.csv.gz`) or a folder of parts (`<table>/part-*.csv.gz`),
+as for `cm_diagnosis`. `read_cm()` reads both and restores column types.
+
+```{r}
+#| label: io
+read_source_csv <- function(path, select = NULL) {
+  if (!file.exists(path)) stop("File not found: ", path)
+  if (!is.null(select)) {
+    header <- names(fread(path, nrows = 0L))
+    missing <- setdiff(select, header)
+    if (length(missing)) {
+      stop(basename(path), " lacks expected columns: ", paste(missing, collapse = ", "))
+    }
+  }
+  fread(path, select = select, colClasses = "character",
+        na.strings = c("", "NA"), showProgress = FALSE)
+}
+
+# Locate exactly one file by regular expression (case-insensitive).
+find_csv <- function(dir, pattern) {
+  hit <- list.files(dir, pattern = pattern, ignore.case = TRUE,
+                    full.names = TRUE, recursive = TRUE)
+  if (length(hit) != 1L) {
+    stop("Expected exactly one file matching '", pattern, "' in ", dir,
+         ", found ", length(hit), ".")
+  }
+  hit
+}
+
+write_cm <- function(dt, path) {
+  dir.create(dirname(path), recursive = TRUE, showWarnings = FALSE)
+  fwrite(dt, path)
+  log_msg("wrote", path, "-", format(nrow(dt), big.mark = ","), "rows")
+  invisible(path)
+}
+
+CM_INTEGER_COLS <- c("year", "position", "n_segments", "los_days", "days_supply",
+                     "months_part_a", "months_part_b", "months_hmo", "months_part_d",
+                     "first_year", "last_year", "utilization_days")
+CM_NUMERIC_COLS <- c("quantity")
+CM_LOGICAL_COLS <- c("discharge_from_thru")
+
+# `int_cols`: extra integer columns of source-specific tables
+# (e.g. DESYNPUF_FLAG_COLS for src_desynpuf_chronic_flags).
+# `select`: columns to read, to save memory on the large tables.
+read_cm <- function(cm_dir, table, int_cols = NULL, select = NULL) {
+  # fwrite compresses natively; fread needs R.utils to decompress .gz input.
+  if (!requireNamespace("R.utils", quietly = TRUE)) {
+    stop("Reading .csv.gz files needs the R.utils package: install.packages(\"R.utils\")")
+  }
+  part_dir <- file.path(cm_dir, table)
+  files <- if (dir.exists(part_dir)) {
+    list.files(part_dir, pattern = "\\.csv\\.gz$", full.names = TRUE)
+  } else {
+    file.path(cm_dir, paste0(table, ".csv.gz"))
+  }
+  if (!length(files) || !all(file.exists(files))) {
+    stop("No file found for table '", table, "' in ", cm_dir)
+  }
+  dt <- rbindlist(lapply(files, fread, select = select, colClasses = "character",
+                         na.strings = c("", "NA"), showProgress = FALSE),
+                  use.names = TRUE)
+  for (v in grep("_date$", names(dt), value = TRUE)) {
+    set(dt, j = v, value = as.IDate(dt[[v]], format = "%Y-%m-%d"))
+  }
+  for (v in intersect(c(CM_INTEGER_COLS, int_cols), names(dt))) {
+    set(dt, j = v, value = as.integer(dt[[v]]))
+  }
+  for (v in intersect(CM_NUMERIC_COLS, names(dt))) set(dt, j = v, value = as.numeric(dt[[v]]))
+  for (v in intersect(CM_LOGICAL_COLS, names(dt))) set(dt, j = v, value = as.logical(dt[[v]]))
+  dt
+}
+```
+
+## Quality-control log
+
+Every rule that changes or fills a value is counted in a log with one row per
+check: table, check name, value, note.
+
+```{r}
+#| label: qc
+qc_new <- function() {
+  data.table(table = character(), check = character(), value = numeric(), note = character())
+}
+qc_add <- function(qc, table, check, value, note = "") {
+  rbind(qc, data.table(table = table, check = check, value = as.numeric(value), note = note))
+}
+
+# Date range as "YYYY-MM-DD to YYYY-MM-DD" for the manifest.
+date_range <- function(x) {
+  x <- x[!is.na(x)]
+  if (!length(x)) return(NA_character_)
+  paste(format(min(x)), "to", format(max(x)))
+}
+```
+
+## Small-cell suppression
+
+Published tables show counts from 1 to `threshold - 1` as `<threshold`
+(threshold 5 for the BC data; the SNDS rule is to be checked). Zeros are
+shown. Complementary suppression (hiding a second cell so that the first
+cannot be recovered from a total) is not automated: check totals by hand, and
+hide percentages computed on a suppressed count.
+
+```{r}
+#| label: suppression
+suppress_small <- function(dt, cols, threshold = 5L) {
+  out <- copy(dt)
+  for (v in cols) {
+    x <- out[[v]]
+    small <- !is.na(x) & x > 0 & x < threshold
+    txt <- format(x, big.mark = ",", trim = TRUE, scientific = FALSE)
+    txt[small] <- paste0("<", threshold)
+    set(out, j = v, value = txt)
+  }
+  out
+}
+```
+
+```{r}
+#| label: suppression-example
+#| purl: false
+suppress_small(data.table(group = c("a", "b", "c"), n = c(0L, 3L, 1250L)), "n")
+```

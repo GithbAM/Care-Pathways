@@ -1,0 +1,291 @@
+---
+title: "Index discharges and follow-up"
+description: "Cohort layer: hospital episodes as index events, eligibility, claims-based diabetes definition, 7- and 30-day outcomes."
+---
+
+The cohort layer reads common-model tables only, so the same page will run on the SNDS adapter's output. It writes one row per index discharge. A person can contribute several index discharges; the models account for it (GEE with an exchangeable working correlation, robust variance for Cox).
+
+## Design choices
+
+| topic | rule | reason |
+|---|---|---|
+| index window | discharges from `index_start` to `index_end` (`config.yml`) | data start on 2008-01-01 and end on 2010-12-31: each index has 365 days of history and 30 days of follow-up inside the data |
+| episodes | a stay starting at most `transfer_gap_days` after the previous discharge continues the same episode | transfers are not readmissions; a readmission is the next episode |
+| death | index kept only if the recorded death date is after the discharge; follow-up censored at the recorded death date; death not used as an outcome | death dates are recorded to the month (all on the 1st), so within-month timing is unknown |
+| coverage | Part A and Part B every month and no HMO month, in each calendar year overlapping history and follow-up, up to the death month | claims are complete only for fee-for-service months; the source gives counts per year, so the rule is approximate |
+| Part D | same rule for Part D, required only for dispensing outcomes | drug events exist only for Part D enrollees |
+| diabetes | ICD-9-CM 250.xx on at least 1 inpatient stay, or on at least 2 outpatient or carrier claims on different dates, within 365 days up to the discharge (index stay included) | simplified claims-based definition, compared below with the CMS flag of the previous year |
+| ambulatory contact | any outpatient or carrier claim | common model v0.1 has no procedure codes, so office visits cannot be told apart from other physician or supplier claims |
+| odd codes | `OTHER`, `XX000` and similar values left as they are | they cannot match the 250 prefix |
+| days' supply | not used | 0 in 2.1 % of events; values rounded to multiples of 10 days |
+
+```{r}
+#| label: settings
+P <- list(
+  index_start = as.IDate(CONFIG$index_start),
+  index_end   = as.IDate(CONFIG$index_end),
+  lookback    = as.integer(CONFIG$lookback_days),
+  followup    = as.integer(CONFIG$followup_days),
+  gap         = as.integer(CONFIG$transfer_gap_days),
+  dm_prefixes = as.character(unlist(CONFIG$diabetes_prefixes)),
+  threshold   = as.integer(CONFIG$small_cell_threshold)
+)
+if (!is.null(CONFIG$keep_dx_prefixes)) {
+  warning("cm_diagnosis was built with keep_dx_prefixes: ambulatory contacts are undercounted.")
+}
+cm <- CONFIG$cm_dir
+kbl <- function(x) knitr::kable(x, format.args = list(big.mark = ","), digits = 3)
+
+flow <- list()
+add_flow <- function(step, dt) {
+  flow[[length(flow) + 1L]] <<- data.table(step = step, n_index = nrow(dt),
+                                            n_persons = uniqueN(dt$person_id))
+}
+
+# Number of dates in `events` (person_id, d) within [w0, w1], for each row of
+# `q` (episode_id, person_id, w0, w1), returned in the order of `q`.
+count_in_window <- function(events, q) {
+  hits <- events[q, on = .(person_id, d >= w0, d <= w1), nomatch = NULL,
+                 .(episode_id = i.episode_id)]
+  n <- hits[, .N, by = episode_id]
+  res <- n$N[match(q$episode_id, n$episode_id)]
+  res[is.na(res)] <- 0L
+  res
+}
+```
+
+## Hospital episodes
+
+```{r}
+#| label: episodes
+stay <- read_cm(cm, "cm_stay")
+add_flow("inpatient stays", stay)
+
+setorder(stay, person_id, admit_date, discharge_date)
+stay[, prev_max_discharge := shift(cummax(as.integer(discharge_date))), by = person_id]
+stay[, new_episode := is.na(prev_max_discharge) |
+                      as.integer(admit_date) > prev_max_discharge + P$gap]
+stay[, episode_seq := cumsum(new_episode), by = person_id]
+
+ep <- stay[, .(admit_date     = min(admit_date),
+               discharge_date = max(discharge_date),
+               n_stays        = .N),
+           by = .(person_id, episode_seq)]
+ep[, `:=`(episode_id = sprintf("%s_%03d", person_id, episode_seq),
+          los_days   = as.integer(discharge_date) - as.integer(admit_date))]
+setorder(ep, person_id, admit_date)
+ep[, next_admit_date := shift(admit_date, type = "lead"), by = person_id]
+add_flow("hospital episodes (transfers chained)", ep)
+rm(stay)
+```
+
+Episodes with more than one stay: `r format(sum(ep$n_stays > 1L), big.mark = ",")`.
+
+## Index discharges and eligibility
+
+```{r}
+#| label: index
+person <- read_cm(cm, "cm_person")
+idx <- ep[discharge_date >= P$index_start & discharge_date <= P$index_end]
+add_flow("discharge in the index window", idx)
+
+idx <- person[, .(person_id, birth_date, sex, death_date)][idx, on = "person_id"]
+idx <- idx[is.na(death_date) | death_date > discharge_date]
+add_flow("recorded death date after the discharge", idx)
+```
+
+Coverage counts months per calendar year. In the year of death, the months expected are those up to the death month; the table below checks that the source counts coverage that way.
+
+```{r}
+#| label: coverage-death-check
+coverage <- read_cm(cm, "cm_coverage")
+setnames(coverage, "year", "cal_year")
+dec <- person[!is.na(death_date),
+              .(person_id, cal_year = year(death_date), death_month = month(death_date))]
+dec <- coverage[dec, on = .(person_id, cal_year)]
+kbl(dec[, .(decedents = .N,
+            no_coverage_row = sum(is.na(months_part_a)),
+            part_a_equals_death_month = mean(months_part_a == death_month, na.rm = TRUE),
+            part_a_at_least_death_month = mean(months_part_a >= death_month, na.rm = TRUE))])
+```
+
+```{r}
+#| label: coverage
+idx[, `:=`(hist_start = discharge_date - P$lookback,
+           fu_end = fifelse(!is.na(death_date) & death_date < discharge_date + P$followup,
+                            death_date, discharge_date + P$followup))]
+yrs <- idx[, .(cal_year = seq(year(hist_start), year(fu_end))),
+           by = .(episode_id, person_id, death_date)]
+yrs <- coverage[yrs, on = .(person_id, cal_year)]
+yrs[, expected := fifelse(!is.na(death_date) & year(death_date) == cal_year,
+                          month(death_date), 12L)]
+cov_ok <- yrs[, .(
+  missing_year = any(is.na(months_part_a)),
+  a_short      = any(months_part_a < expected, na.rm = TRUE),
+  b_short      = any(months_part_b < expected, na.rm = TRUE),
+  hmo          = any(months_hmo > 0L, na.rm = TRUE),
+  part_d_ok    = isTRUE(all(months_part_d >= expected))
+), by = episode_id]
+cov_ok[, ab_ok := !missing_year & !a_short & !b_short & !hmo]
+```
+
+Reasons for exclusion at the coverage step (an index discharge can fail several criteria; `hmo_only` fails on HMO months alone):
+
+```{r}
+#| label: coverage-reasons
+kbl(cov_ok[, .(index_discharges = .N,
+               missing_year     = sum(missing_year),
+               part_a_short     = sum(a_short),
+               part_b_short     = sum(b_short),
+               any_hmo_month    = sum(hmo),
+               hmo_only         = sum(hmo & !missing_year & !a_short & !b_short),
+               eligible         = sum(ab_ok))])
+```
+
+```{r}
+#| label: coverage-apply
+idx <- cov_ok[, .(episode_id, ab_ok, part_d_ok)][idx, on = "episode_id"]
+idx <- idx[ab_ok == TRUE]
+add_flow("Part A and B every month, no HMO, over history and follow-up", idx)
+idx[, ab_ok := NULL]
+rm(yrs, cov_ok, dec)
+```
+
+## Diabetes, contacts, dispensings, readmission
+
+```{r}
+#| label: events
+dx <- read_cm(cm, "cm_diagnosis", select = c("person_id", "setting", "start_date", "code"))
+dm     <- dx[has_prefix(code, P$dm_prefixes)]
+dm_ip  <- unique(dm[setting == "inpatient", .(person_id, d = start_date)])
+dm_amb <- unique(dm[setting != "inpatient", .(person_id, d = start_date)])
+amb    <- unique(dx[setting != "inpatient", .(person_id, d = start_date)])  # contact days
+rm(dx, dm); invisible(gc())
+
+rx <- read_cm(cm, "cm_dispensing", select = c("person_id", "dispense_date"))
+rx <- unique(rx[, .(person_id, d = dispense_date)])
+prior <- ep[, .(person_id, d = discharge_date)]
+
+q_hist  <- idx[, .(episode_id, person_id, w0 = discharge_date - P$lookback, w1 = discharge_date)]
+q_prior <- idx[, .(episode_id, person_id, w0 = discharge_date - P$lookback, w1 = admit_date - 1L)]
+q7      <- idx[, .(episode_id, person_id, w0 = discharge_date + 1L, w1 = discharge_date + 7L)]
+q30     <- idx[, .(episode_id, person_id, w0 = discharge_date + 1L, w1 = discharge_date + P$followup)]
+
+idx[, `:=`(n_dm_inpatient   = count_in_window(dm_ip, q_hist),
+           n_dm_ambulatory  = count_in_window(dm_amb, q_hist),
+           n_prior_episodes = count_in_window(prior, q_prior),
+           contact_7        = count_in_window(amb, q7) > 0L,
+           contact_30       = count_in_window(amb, q30) > 0L,
+           dispensing_7     = count_in_window(rx, q7) > 0L,
+           dispensing_30    = count_in_window(rx, q30) > 0L)]
+idx[, diabetes_claims := n_dm_inpatient >= 1L | n_dm_ambulatory >= 2L]
+idx[part_d_ok == FALSE, `:=`(dispensing_7 = NA, dispensing_30 = NA)]
+
+# Readmission: next episode within the follow-up; time censored at the recorded death date.
+idx[, days_to_readmit := as.integer(next_admit_date) - as.integer(discharge_date)]
+idx[, readmit_30 := !is.na(days_to_readmit) & days_to_readmit <= P$followup]
+idx[, days_to_death := as.integer(death_date) - as.integer(discharge_date)]
+idx[, time_30 := pmin(fifelse(readmit_30, days_to_readmit, P$followup),
+                      fcoalesce(days_to_death, P$followup))]
+idx[, event_30 := readmit_30 & days_to_readmit <= time_30]
+rm(dm_ip, dm_amb, amb, rx, prior); invisible(gc())
+```
+
+## Covariates
+
+Age at discharge (birth dates are recorded to the month), sex, length of stay, episodes in the previous 12 months, and the CMS chronic-condition flags of the calendar year before the discharge (prefix `prior_`).
+
+```{r}
+#| label: covariates
+idx[, `:=`(age        = as.integer((as.integer(discharge_date) - as.integer(birth_date)) %/% 365.25),
+           index_year = year(discharge_date))]
+idx[, age_group := cut(age, c(-Inf, 64, 74, 84, Inf), labels = c("<65", "65-74", "75-84", "85+"))]
+
+flags <- read_cm(cm, "src_desynpuf_chronic_flags", int_cols = DESYNPUF_FLAG_COLS)
+fl <- flags[, c(list(person_id = person_id, index_year = year + 1L), .SD),
+            .SDcols = DESYNPUF_FLAG_COLS]
+setnames(fl, DESYNPUF_FLAG_COLS, paste0("prior_", DESYNPUF_FLAG_COLS))
+idx <- fl[idx, on = .(person_id, index_year)]
+rm(flags, fl)
+
+add_flow("diabetes (claims-based definition)", idx[diabetes_claims == TRUE])
+```
+
+## Flow of index discharges
+
+```{r}
+#| label: flowchart
+kbl(rbindlist(flow))
+```
+
+Part D enrolled over history and follow-up (dispensing outcomes defined):
+`r format(sum(idx$part_d_ok), big.mark = ",")` of `r format(nrow(idx), big.mark = ",")` index discharges.
+
+## Claims-based definition and CMS flag
+
+Index discharges by the claims-based definition and the CMS diabetes flag of
+the previous year. The CMS flag is the closest DE-SynPUF counterpart of the
+CNAM *cartographie* indicator: a precomputed, algorithm-based flag.
+
+```{r}
+#| label: concordance
+conc <- idx[, .N, by = .(claims_based = fifelse(diabetes_claims, "yes", "no"),
+                         cms_flag_prior_year = fifelse(prior_diabetes == 1L, "yes", "no"))]
+kbl(dcast(conc, claims_based ~ cms_flag_prior_year, value.var = "N", fill = 0L))
+agree  <- conc[, sum(N[claims_based == cms_flag_prior_year]) / sum(N)]
+p_cl   <- mean(idx$diabetes_claims)
+p_fl   <- mean(idx$prior_diabetes == 1L)
+chance <- p_cl * p_fl + (1 - p_cl) * (1 - p_fl)
+kappa  <- (agree - chance) / (1 - chance)
+```
+
+Agreement: `r round(100 * agree, 1)` % of index discharges; Cohen's kappa `r round(kappa, 2)`. With a prevalence near two thirds under both definitions, agreement by chance alone is high, so kappa is the more informative measure. Part of the disagreement is expected by design: the CMS flag is that of the previous year, so diabetes first recorded in the index year counts as a disagreement; and the CMS flag comes from its own algorithm, not from the simplified definition used here.
+
+## Outcomes
+
+```{r}
+#| label: outcomes
+outs <- c("readmit_30", "contact_7", "contact_30", "dispensing_7", "dispensing_30")
+long <- melt(idx[, c("diabetes_claims", outs), with = FALSE],
+             id.vars = "diabetes_claims", variable.name = "outcome", value.name = "x")
+summ <- long[, .(events = sum(x, na.rm = TRUE), denominator = sum(!is.na(x))),
+             by = .(population = fifelse(diabetes_claims, "diabetes", "no diabetes"), outcome)]
+summ[, percent := round(100 * events / denominator, 1)]
+summ[events > 0 & events < P$threshold, percent := NA_real_]
+setorder(summ, population, outcome)
+kbl(suppress_small(summ, c("events", "denominator"), P$threshold))
+rm(long)
+```
+
+## Output
+
+```{r}
+#| label: write
+keep <- c("episode_id", "person_id", "sex", "age", "age_group", "index_year",
+          "admit_date", "discharge_date", "los_days", "n_stays", "n_prior_episodes",
+          paste0("prior_", DESYNPUF_FLAG_COLS),
+          "diabetes_claims", "n_dm_inpatient", "n_dm_ambulatory", "part_d_ok",
+          "readmit_30", "days_to_readmit", "time_30", "event_30",
+          "contact_7", "contact_30", "dispensing_7", "dispensing_30", "death_date")
+cohort <- idx[, ..keep]
+setorder(cohort, person_id, discharge_date)
+write_cm(cohort, file.path(CONFIG$cohort_dir, "cohort_index.csv.gz"))
+fwrite(rbindlist(flow), file.path(CONFIG$cohort_dir, "flow_r.csv"))   # for the SAS check
+```
+
+`cohort_index.csv.gz`, one row per index discharge:
+
+| column | content |
+|---|---|
+| episode_id, person_id | episode key; person (cluster for the models) |
+| sex, age, age_group, index_year | at discharge |
+| admit_date, discharge_date, los_days, n_stays | episode (stays chained across transfers) |
+| n_prior_episodes | episodes discharged in the 365 days before discharge and before admission |
+| prior_* | CMS chronic-condition flags of the previous calendar year (1/0) |
+| diabetes_claims, n_dm_inpatient, n_dm_ambulatory | claims-based definition and its components |
+| part_d_ok | Part D enrolled over history and follow-up |
+| readmit_30, days_to_readmit | next episode within 30 days; days to the next episode (any delay) |
+| time_30, event_30 | time to readmission, censored at 30 days or at the recorded death date |
+| contact_7, contact_30 | outpatient or carrier claim on days 1–7, 1–30 |
+| dispensing_7, dispensing_30 | drug event on days 1–7, 1–30; missing without Part D |
+| death_date | recorded death date (month precision) |

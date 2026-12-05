@@ -1,0 +1,447 @@
+---
+title: "DE-SynPUF adapter"
+description: "Rules and functions that turn CMS DE-SynPUF 2008–2010 files into the common model."
+---
+
+The common model ([specification](../docs/common_model.qmd)) does not depend on
+any one source: the cohort layer reads `cm_*` tables only, so a second adapter
+(synthetic SNDS) can be added without touching it. This page is the only place
+that knows DE-SynPUF file layouts and column names (CMS DE 1.0 Codebook).
+
+This page defines functions only; [Build the common model](30_run_adapter.qmd)
+runs them. They rely on the [shared helpers](10_utils.qmd).
+
+```{r}
+#| label: packages
+suppressPackageStartupMessages(library(data.table))
+```
+
+## Source columns used
+
+Only the columns below are read, which keeps memory use down on the carrier
+files (the largest).
+
+```{r}
+#| label: columns
+SP_FLAGS <- c("SP_ALZHDMTA", "SP_CHF", "SP_CHRNKIDN", "SP_CNCR", "SP_COPD",
+              "SP_DEPRESSN", "SP_DIABETES", "SP_ISCHMCHT", "SP_OSTEOPRS",
+              "SP_RA_OA", "SP_STRKETIA")
+
+# Names of the flag columns in src_desynpuf_chronic_flags (1 = yes, 0 = no).
+DESYNPUF_FLAG_COLS <- tolower(sub("^SP_", "", SP_FLAGS))
+
+BENE_COLS <- c("DESYNPUF_ID", "BENE_BIRTH_DT", "BENE_DEATH_DT", "BENE_SEX_IDENT_CD",
+               "BENE_HI_CVRAGE_TOT_MONS", "BENE_SMI_CVRAGE_TOT_MONS",
+               "BENE_HMO_CVRAGE_TOT_MONS", "PLAN_CVRG_MOS_NUM", SP_FLAGS)
+
+IP_DX   <- c("ADMTNG_ICD9_DGNS_CD", sprintf("ICD9_DGNS_CD_%d", 1:10))
+IP_COLS <- c("DESYNPUF_ID", "CLM_ID", "SEGMENT", "CLM_FROM_DT", "CLM_THRU_DT",
+             "CLM_ADMSN_DT", "NCH_BENE_DSCHRG_DT", "CLM_UTLZTN_DAY_CNT",
+             "CLM_DRG_CD", IP_DX)
+
+OP_DX   <- sprintf("ICD9_DGNS_CD_%d", 1:10)
+OP_COLS <- c("DESYNPUF_ID", "CLM_ID", "SEGMENT", "CLM_FROM_DT", "CLM_THRU_DT", OP_DX)
+
+CAR_DX      <- sprintf("ICD9_DGNS_CD_%d", 1:8)
+CAR_LINE_DX <- sprintf("LINE_ICD9_DGNS_CD_%d", 1:13)
+CAR_COLS    <- c("DESYNPUF_ID", "CLM_ID", "CLM_FROM_DT", "CLM_THRU_DT", CAR_DX)
+
+PDE_COLS <- c("DESYNPUF_ID", "PDE_ID", "SRVC_DT", "PROD_SRVC_ID",
+              "QTY_DSPNSD_NUM", "DAYS_SUPLY_NUM")
+```
+
+## Locating the files
+
+File names are matched exactly, subsample number included, so files of
+another subsample in the same folder are never picked up.
+
+```{r}
+#| label: paths
+desynpuf_paths <- function(raw_dir, sample, years = 2008:2010) {
+  s <- sample
+  bene <- vapply(years, function(y) {
+    find_csv(raw_dir, sprintf("^DE1_0_%d_Beneficiary_Summary_File_Sample_%d\\.csv$", y, s))
+  }, character(1))
+  names(bene) <- as.character(years)
+  list(
+    bene       = bene,
+    inpatient  = find_csv(raw_dir, sprintf("^DE1_0_2008_to_2010_Inpatient_Claims_Sample_%d\\.csv$", s)),
+    outpatient = find_csv(raw_dir, sprintf("^DE1_0_2008_to_2010_Outpatient_Claims_Sample_%d\\.csv$", s)),
+    carrier    = c(
+      A = find_csv(raw_dir, sprintf("^DE1_0_2008_to_2010_Carrier_Claims_Sample_%dA\\.csv$", s)),
+      B = find_csv(raw_dir, sprintf("^DE1_0_2008_to_2010_Carrier_Claims_Sample_%dB\\.csv$", s))
+    ),
+    pde        = find_csv(raw_dir, sprintf("^DE1_0_2008_to_2010_Prescription_Drug_Events_Sample_%d\\.csv$", s))
+  )
+}
+```
+
+## Persons, coverage and chronic-condition flags
+
+The three yearly beneficiary files give:
+
+- **cm_person**, one row per person. Values may differ across yearly files:
+  the latest non-missing birth date and sex are kept, the latest death date,
+  and conflicting birth dates are counted. Sex code 1 = male, 2 = female.
+- **cm_coverage**, one row per person and year: months of Part A, Part B, HMO
+  and Part D coverage. The source gives a count of months, not which months.
+- **src_desynpuf_chronic_flags**: the CMS chronic-condition indicators
+  (source coding 1 = yes, 2 = no, stored as 1/0). They are precomputed flags,
+  kept outside the common model.
+
+```{r}
+#| label: person-coverage
+build_person_coverage <- function(bene_paths, qc) {
+  bene <- rbindlist(lapply(names(bene_paths), function(y) {
+    d <- read_source_csv(bene_paths[[y]], select = BENE_COLS)
+    d[, year := as.integer(y)]
+    d
+  }), use.names = TRUE)
+  bene[, `:=`(birth_date = parse_yyyymmdd(BENE_BIRTH_DT),
+              death_date = parse_yyyymmdd(BENE_DEATH_DT))]
+  setorder(bene, DESYNPUF_ID, year)
+
+  person <- bene[, .(
+    birth_date     = last_non_na(birth_date),
+    sex_code       = last_non_na(BENE_SEX_IDENT_CD),
+    death_date     = max_or_na(death_date),
+    first_year     = min(year),
+    last_year      = max(year),
+    n_birth_values = uniqueN(birth_date[!is.na(birth_date)])
+  ), by = .(person_id = DESYNPUF_ID)]
+  person[, sex := fcase(sex_code == "1", "M", sex_code == "2", "F",
+                        default = NA_character_)]
+
+  qc <- qc_add(qc, "cm_person", "n_persons", nrow(person))
+  qc <- qc_add(qc, "cm_person", "n_conflicting_birth_dates", sum(person$n_birth_values > 1L),
+               "persons whose birth date differs across yearly files")
+  qc <- qc_add(qc, "cm_person", "n_missing_sex", sum(is.na(person$sex)))
+  qc <- qc_add(qc, "cm_person", "n_deaths", sum(!is.na(person$death_date)))
+  person <- person[, .(person_id, birth_date, sex, death_date, first_year, last_year)]
+
+  coverage <- bene[, .(
+    person_id     = DESYNPUF_ID,
+    year,
+    months_part_a = as.integer(BENE_HI_CVRAGE_TOT_MONS),
+    months_part_b = as.integer(BENE_SMI_CVRAGE_TOT_MONS),
+    months_hmo    = as.integer(BENE_HMO_CVRAGE_TOT_MONS),
+    months_part_d = as.integer(PLAN_CVRG_MOS_NUM)
+  )]
+  month_cols <- c("months_part_a", "months_part_b", "months_hmo", "months_part_d")
+  out_of_range <- sum(vapply(month_cols, function(v) {
+    x <- coverage[[v]]
+    sum(is.na(x) | x < 0L | x > 12L)
+  }, numeric(1)))
+  qc <- qc_add(qc, "cm_coverage", "n_month_values_missing_or_out_of_0_12", out_of_range)
+
+  flags <- bene[, c("DESYNPUF_ID", "year", SP_FLAGS), with = FALSE]
+  setnames(flags, "DESYNPUF_ID", "person_id")
+  for (v in SP_FLAGS) set(flags, j = v, value = as.integer(flags[[v]] == "1"))
+  setnames(flags, SP_FLAGS, DESYNPUF_FLAG_COLS)
+
+  list(person = person, coverage = coverage, flags = flags, qc = qc)
+}
+```
+
+## Diagnoses: from wide claim columns to long rows
+
+Each claim carries its diagnoses in numbered columns. They are turned into one
+row per (claim, code):
+
+- the loop goes column by column instead of reshaping the whole table, so
+  memory grows with the number of non-empty codes only;
+- codes are normalized (`250.00` and `25000` are the same code);
+- when a code appears in several positions of the same claim, one row is kept,
+  with the most informative role: principal > other > admitting > line;
+- `principal` is assigned only to position 1 of inpatient claims. For
+  outpatient and carrier claims the position is kept and no role is inferred.
+
+```{r}
+#| label: diagnoses
+empty_idate <- function() structure(integer(), class = c("IDate", "Date"))
+
+empty_dx <- function() {
+  data.table(person_id = character(), event_id = character(), setting = character(),
+             start_date = empty_idate(), end_date = empty_idate(),
+             code = character(), code_system = character(), dx_role = character(),
+             position = integer(), source_var = character())
+}
+
+extract_dx <- function(dt, dx_cols, setting_value, event_prefix, keep_prefixes = NULL) {
+  parts <- vector("list", length(dx_cols))
+  for (i in seq_along(dx_cols)) {
+    code <- normalize_icd9(dt[[dx_cols[i]]])
+    keep <- !is.na(code)
+    if (!is.null(keep_prefixes)) keep <- keep & has_prefix(code, keep_prefixes)
+    if (!any(keep)) next
+    parts[[i]] <- data.table(
+      person_id  = dt[["DESYNPUF_ID"]][keep],
+      event_id   = paste0(event_prefix, dt[["CLM_ID"]][keep]),
+      start_date = dt[["start_date"]][keep],
+      end_date   = dt[["end_date"]][keep],
+      code       = code[keep],
+      source_var = dx_cols[i]
+    )
+  }
+  dx <- rbindlist(parts)          # NULL elements (empty columns) are skipped
+  if (!nrow(dx)) return(empty_dx())
+
+  pos <- suppressWarnings(as.integer(sub("^.*_([0-9]+)$", "\\1", dx$source_var)))
+  dx[, position := pos]
+  dx[source_var == "ADMTNG_ICD9_DGNS_CD", position := 0L]
+  dx[, dx_role := fcase(
+    source_var == "ADMTNG_ICD9_DGNS_CD",            "admitting",
+    startsWith(source_var, "LINE_"),                "line",
+    setting_value == "inpatient" & position == 1L,  "principal",
+    default = "other"
+  )]
+  dx[, role_rank := fcase(dx_role == "principal", 1L, dx_role == "other", 2L,
+                          dx_role == "admitting", 3L, default = 4L)]
+  setorder(dx, event_id, code, role_rank, position)
+  dx <- unique(dx, by = c("event_id", "code"))
+  dx[, role_rank := NULL]
+  dx[, `:=`(setting = setting_value, code_system = "ICD9CM")]
+  setcolorder(dx, names(empty_dx()))
+  dx[]
+}
+
+qc_dx <- function(qc, dx, label) {
+  qc <- qc_add(qc, "cm_diagnosis", paste0("n_rows_", label), nrow(dx))
+  qc <- qc_add(qc, "cm_diagnosis", paste0("n_codes_not_icd9_shaped_", label),
+               sum(!is_icd9_shaped(dx$code)),
+               "kept as-is; inspect before defining cases")
+  qc
+}
+```
+
+## Inpatient stays
+
+An inpatient claim has at most two segments (codebook); they are collapsed
+into one stay.
+
+- Admission: `CLM_ADMSN_DT`, else the claim start date.
+- Discharge: `NCH_BENE_DSCHRG_DT`, else the claim end date. Stays where the
+  claim end date had to be used are flagged (`discharge_from_thru`) and counted.
+- The stay's diagnoses carry the stay dates, so both segments agree.
+
+```{r}
+#| label: inpatient
+build_inpatient <- function(path, keep_dx_prefixes, qc) {
+  ip <- read_source_csv(path, select = IP_COLS)
+  ip[, `:=`(from_dt   = parse_yyyymmdd(CLM_FROM_DT),
+            thru_dt   = parse_yyyymmdd(CLM_THRU_DT),
+            admsn_dt  = parse_yyyymmdd(CLM_ADMSN_DT),
+            dschrg_dt = parse_yyyymmdd(NCH_BENE_DSCHRG_DT))]
+  ip[, `:=`(admit_row     = fcoalesce(admsn_dt, from_dt),
+            discharge_row = fcoalesce(dschrg_dt, thru_dt))]
+
+  stay <- ip[, .(
+    admit_date          = min_or_na(admit_row),
+    discharge_date      = max_or_na(discharge_row),
+    discharge_from_thru = all(is.na(dschrg_dt)),
+    n_segments          = .N,
+    drg_code            = last_non_na(CLM_DRG_CD),
+    utilization_days    = max_or_na(suppressWarnings(as.integer(CLM_UTLZTN_DAY_CNT)))
+  ), by = .(person_id = DESYNPUF_ID, claim_id = CLM_ID)]
+  stay[, `:=`(stay_id  = paste0("IP_", claim_id),
+              setting  = "inpatient",
+              los_days = as.integer(discharge_date) - as.integer(admit_date))]
+
+  # Stay-level dates onto every segment row, before extracting diagnoses.
+  ip[stay, on = c(DESYNPUF_ID = "person_id", CLM_ID = "claim_id"),
+     `:=`(start_date = i.admit_date, end_date = i.discharge_date)]
+
+  stay <- stay[, .(stay_id, person_id, setting, admit_date, discharge_date, los_days,
+                   n_segments, discharge_from_thru, drg_code, utilization_days)]
+
+  qc <- qc_add(qc, "cm_stay", "n_claim_rows", nrow(ip))
+  qc <- qc_add(qc, "cm_stay", "n_stays", nrow(stay))
+  qc <- qc_add(qc, "cm_stay", "n_stays_two_segments", sum(stay$n_segments > 1L))
+  qc <- qc_add(qc, "cm_stay", "n_discharge_from_claim_end", sum(stay$discharge_from_thru),
+               "NCH_BENE_DSCHRG_DT missing, CLM_THRU_DT used")
+  qc <- qc_add(qc, "cm_stay", "n_missing_admit_or_discharge",
+               sum(is.na(stay$admit_date) | is.na(stay$discharge_date)))
+  qc <- qc_add(qc, "cm_stay", "n_discharge_before_admit", sum(stay$los_days < 0L, na.rm = TRUE))
+  qc <- qc_add(qc, "cm_stay", "n_same_day_stays", sum(stay$los_days == 0L, na.rm = TRUE))
+
+  dx <- extract_dx(ip, IP_DX, "inpatient", "IP_", keep_dx_prefixes)
+  qc <- qc_dx(qc, dx, "inpatient")
+
+  list(stay = stay, dx = dx, qc = qc)
+}
+```
+
+## Outpatient and carrier diagnoses
+
+Hospital outpatient claims and carrier (physician and supplier) claims
+contribute diagnoses only. Each sample has two carrier files (A and B),
+processed one at a time; carrier line-level codes are optional.
+
+```{r}
+#| label: outpatient-carrier
+build_outpatient_dx <- function(path, keep_dx_prefixes, qc) {
+  op <- read_source_csv(path, select = OP_COLS)
+  op[, `:=`(start_date = parse_yyyymmdd(CLM_FROM_DT),
+            end_date   = parse_yyyymmdd(CLM_THRU_DT))]
+  qc <- qc_add(qc, "cm_diagnosis", "n_outpatient_claim_rows", nrow(op))
+  dx <- extract_dx(op, OP_DX, "outpatient", "OP_", keep_dx_prefixes)
+  qc <- qc_dx(qc, dx, "outpatient")
+  list(dx = dx, qc = qc)
+}
+
+build_carrier_dx <- function(path, part, keep_dx_prefixes, include_line_dx, qc) {
+  cols <- if (include_line_dx) c(CAR_COLS, CAR_LINE_DX) else CAR_COLS
+  car <- read_source_csv(path, select = cols)
+  car[, `:=`(start_date = parse_yyyymmdd(CLM_FROM_DT),
+             end_date   = parse_yyyymmdd(CLM_THRU_DT))]
+  qc <- qc_add(qc, "cm_diagnosis", paste0("n_carrier_claim_rows_", part), nrow(car))
+  dx_cols <- if (include_line_dx) c(CAR_DX, CAR_LINE_DX) else CAR_DX
+  dx <- extract_dx(car, dx_cols, "carrier", "CA_", keep_dx_prefixes)
+  qc <- qc_dx(qc, dx, paste0("carrier_", part))
+  list(dx = dx, qc = qc)
+}
+```
+
+## Drug dispensings
+
+One row per prescription drug event. Product codes are stored as 11-digit
+NDCs; padded codes, non-numeric codes (set to missing), missing or zero days'
+supply and duplicate event IDs are counted, not dropped.
+
+```{r}
+#| label: dispensing
+build_dispensing <- function(path, qc) {
+  pde <- read_source_csv(path, select = PDE_COLS)
+  raw_digits <- nchar(gsub("[^0-9]", "", pde$PROD_SRVC_ID))
+  rx <- pde[, .(
+    dispensing_id = paste0("RX_", PDE_ID),
+    person_id     = DESYNPUF_ID,
+    dispense_date = parse_yyyymmdd(SRVC_DT),
+    drug_code     = normalize_ndc(PROD_SRVC_ID),
+    code_system   = "NDC11",
+    days_supply   = suppressWarnings(as.integer(DAYS_SUPLY_NUM)),
+    quantity      = suppressWarnings(as.numeric(QTY_DSPNSD_NUM))
+  )]
+  qc <- qc_add(qc, "cm_dispensing", "n_rows", nrow(rx))
+  qc <- qc_add(qc, "cm_dispensing", "n_missing_date", sum(is.na(rx$dispense_date)))
+  qc <- qc_add(qc, "cm_dispensing", "n_missing_or_zero_days_supply",
+               sum(is.na(rx$days_supply) | rx$days_supply == 0L))
+  qc <- qc_add(qc, "cm_dispensing", "n_drug_code_left_padded",
+               sum(raw_digits > 0L & raw_digits < 11L, na.rm = TRUE),
+               "source code had 1 to 10 digits")
+  qc <- qc_add(qc, "cm_dispensing", "n_drug_code_no_digits",
+               sum(raw_digits == 0L, na.rm = TRUE), "non-numeric source value, set to missing")
+  qc <- qc_add(qc, "cm_dispensing", "n_drug_code_missing_or_over_11_digits",
+               sum(is.na(rx$drug_code) | nchar(rx$drug_code) != 11L))
+  qc <- qc_add(qc, "cm_dispensing", "n_duplicate_ids", sum(duplicated(rx$dispensing_id)))
+  list(rx = rx, qc = qc)
+}
+```
+
+## Cross-table checks and orchestration
+
+Every table is checked for persons absent from `cm_person` and for dates
+outside the observation window. The run writes the tables, the QC log
+(`qc_adapter.csv`) and a manifest (`manifest.csv`), and frees memory between
+source files.
+
+```{r}
+#| label: orchestration
+qc_links <- function(qc, table, label, dt, date_col, person_ids, obs_start, obs_end) {
+  qc <- qc_add(qc, table, paste0("n_orphan_rows_", label), sum(!dt$person_id %in% person_ids),
+               "person_id absent from cm_person")
+  d <- dt[[date_col]]
+  qc <- qc_add(qc, table, paste0("n_", date_col, "_outside_window_", label),
+               sum(d < obs_start | d > obs_end, na.rm = TRUE),
+               paste("window", obs_start, "to", obs_end))
+  qc
+}
+
+manifest_row <- function(table, path, dt, date_col = NULL) {
+  data.table(table = table, file = path, n_rows = nrow(dt),
+             n_persons = uniqueN(dt$person_id),
+             date_range = if (is.null(date_col)) NA_character_ else date_range(dt[[date_col]]))
+}
+
+run_adapter_desynpuf <- function(raw_dir, out_dir, sample, years = 2008:2010,
+                                 keep_dx_prefixes = NULL,
+                                 include_carrier_line_dx = FALSE) {
+  t0 <- Sys.time()
+  log_msg("DE-SynPUF adapter - sample", sample, "-", raw_dir, "->", out_dir)
+  paths <- desynpuf_paths(raw_dir, sample, years)
+  obs_start <- as.IDate(sprintf("%d-01-01", min(years)))
+  obs_end   <- as.IDate(sprintf("%d-12-31", max(years)))
+
+  dir.create(out_dir, recursive = TRUE, showWarnings = FALSE)
+  dx_dir <- file.path(out_dir, "cm_diagnosis")
+  dir.create(dx_dir, recursive = TRUE, showWarnings = FALSE)
+  unlink(list.files(dx_dir, full.names = TRUE))   # no stale parts from earlier runs
+
+  qc <- qc_new()
+  manifest <- list()
+
+  # 1. Persons and coverage
+  log_msg("beneficiary summary files")
+  pc <- build_person_coverage(paths$bene, qc)
+  qc <- pc$qc
+  ids <- pc$person$person_id
+  f <- file.path(out_dir, "cm_person.csv.gz");   write_cm(pc$person, f)
+  manifest[["person"]] <- manifest_row("cm_person", f, pc$person, "death_date")
+  f <- file.path(out_dir, "cm_coverage.csv.gz"); write_cm(pc$coverage, f)
+  manifest[["coverage"]] <- manifest_row("cm_coverage", f, pc$coverage)
+  f <- file.path(out_dir, "src_desynpuf_chronic_flags.csv.gz"); write_cm(pc$flags, f)
+  manifest[["flags"]] <- manifest_row("src_desynpuf_chronic_flags", f, pc$flags)
+  rm(pc); invisible(gc())
+
+  # 2. Inpatient stays and diagnoses
+  log_msg("inpatient claims")
+  ip <- build_inpatient(paths$inpatient, keep_dx_prefixes, qc)
+  qc <- ip$qc
+  qc <- qc_links(qc, "cm_stay", "inpatient", ip$stay, "discharge_date", ids, obs_start, obs_end)
+  f <- file.path(out_dir, "cm_stay.csv.gz"); write_cm(ip$stay, f)
+  manifest[["stay"]] <- manifest_row("cm_stay", f, ip$stay, "discharge_date")
+  f <- file.path(dx_dir, "part-inpatient.csv.gz"); write_cm(ip$dx, f)
+  manifest[["dx_ip"]] <- manifest_row("cm_diagnosis", f, ip$dx, "start_date")
+  rm(ip); invisible(gc())
+
+  # 3. Outpatient diagnoses
+  log_msg("outpatient claims")
+  op <- build_outpatient_dx(paths$outpatient, keep_dx_prefixes, qc)
+  qc <- op$qc
+  qc <- qc_links(qc, "cm_diagnosis", "outpatient", op$dx, "start_date", ids, obs_start, obs_end)
+  f <- file.path(dx_dir, "part-outpatient.csv.gz"); write_cm(op$dx, f)
+  manifest[["dx_op"]] <- manifest_row("cm_diagnosis", f, op$dx, "start_date")
+  rm(op); invisible(gc())
+
+  # 4. Carrier diagnoses (two CSV files per sample)
+  for (part in names(paths$carrier)) {
+    log_msg("carrier claims, file", part)
+    car <- build_carrier_dx(paths$carrier[[part]], part, keep_dx_prefixes,
+                            include_carrier_line_dx, qc)
+    qc <- car$qc
+    qc <- qc_links(qc, "cm_diagnosis", paste0("carrier_", part), car$dx, "start_date",
+                   ids, obs_start, obs_end)
+    f <- file.path(dx_dir, sprintf("part-carrier-%s.csv.gz", part)); write_cm(car$dx, f)
+    manifest[[paste0("dx_car_", part)]] <- manifest_row("cm_diagnosis", f, car$dx, "start_date")
+    rm(car); invisible(gc())
+  }
+
+  # 5. Dispensings
+  log_msg("prescription drug events")
+  rx <- build_dispensing(paths$pde, qc)
+  qc <- rx$qc
+  qc <- qc_links(qc, "cm_dispensing", "pde", rx$rx, "dispense_date", ids, obs_start, obs_end)
+  f <- file.path(out_dir, "cm_dispensing.csv.gz"); write_cm(rx$rx, f)
+  manifest[["rx"]] <- manifest_row("cm_dispensing", f, rx$rx, "dispense_date")
+  rm(rx); invisible(gc())
+
+  # 6. QC log and manifest
+  manifest <- rbindlist(manifest)
+  manifest[, `:=`(source = "CMS DE-SynPUF", sample = sample,
+                  created = format(Sys.time(), "%Y-%m-%d %H:%M"))]
+  fwrite(qc, file.path(out_dir, "qc_adapter.csv"))
+  fwrite(manifest, file.path(out_dir, "manifest.csv"))
+  log_msg("done in", round(as.numeric(difftime(Sys.time(), t0, units = "mins")), 1), "min")
+  invisible(list(qc = qc, manifest = manifest))
+}
+```

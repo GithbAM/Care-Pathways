@@ -1,0 +1,153 @@
+---
+title: "Early ambulatory contact and readmission"
+description: "Landmark analysis on day 7 in the diabetes population: GEE with exchangeable correlation, Cox model with robust variance."
+---
+
+## Question and design
+
+Among index discharges of people with diabetes (claims-based definition, see [cohort](40_cohort.qmd)), is an outpatient or carrier claim on days 1–7 after
+discharge associated with readmission on days 8–30?
+
+The design carries over to the BC question (opioid agonist treatment dispensed on days 1–2 after release, outcomes afterwards):
+
+- **Landmark on day 7.** The exposure is measured on days 1–7 and the outcome counted from day 8. Discharges followed by a readmission or a recorded death by day 7 are excluded: they could not be exposed over the whole window, and keeping them would credit the unexposed with early events (immortal-time bias).
+- **Repeated index discharges.** A person contributes every eligible discharge. GEE (logit link, exchangeable working correlation) gives odds ratios with robust standard errors; the Cox model of time from day 7 to readmission uses a robust variance clustered on the person. An independence working correlation is fitted as a sensitivity analysis.
+- **Adjustment set:** age group, sex, length of stay, episodes in the previous 12 months, index year, CMS chronic-condition flags of the previous year.
+
+DE-SynPUF is synthetic: the estimates test the pipeline and carry no clinical meaning. On real data, early contact would be expected to be confounded by severity (sicker patients are seen sooner), which the adjustment set only partly captures.
+
+```{r}
+#| label: packages
+suppressPackageStartupMessages({
+  library(geepack)
+  library(survival)
+})
+kbl <- function(x) knitr::kable(x, format.args = list(big.mark = ","), digits = 3)
+threshold <- as.integer(CONFIG$small_cell_threshold)
+followup  <- as.integer(CONFIG$followup_days)
+landmark  <- 7L
+```
+
+## Landmark population
+
+```{r}
+#| label: landmark
+coh <- fread(file.path(CONFIG$cohort_dir, "cohort_index.csv.gz"),
+             na.strings = c("", "NA"),
+             colClasses = list(character = c("episode_id", "person_id")))
+for (v in c("admit_date", "discharge_date", "death_date")) {
+  set(coh, j = v, value = as.IDate(as.character(coh[[v]]), format = "%Y-%m-%d"))
+}
+
+pop <- coh[diabetes_claims == TRUE]
+lmk  <- pop[(is.na(death_date) | death_date > discharge_date + landmark) &
+           (is.na(days_to_readmit) | days_to_readmit > landmark)]
+
+lmk[, `:=`(exposed       = as.integer(contact_7),
+          y             = as.integer(!is.na(days_to_readmit) & days_to_readmit <= followup),
+          days_to_death = as.integer(death_date) - as.integer(discharge_date))]
+lmk[, stop_day := pmin(fifelse(y == 1L, days_to_readmit, followup),
+                      fcoalesce(days_to_death, followup))]
+lmk[, time_lm := stop_day - landmark]
+
+lmk[, `:=`(age_group   = relevel(factor(age_group), ref = "65-74"),
+          sex         = factor(sex),
+          los_group   = cut(los_days, c(-Inf, 2, 4, 7, Inf), labels = c("0-2", "3-4", "5-7", "8+")),
+          prior_group = cut(n_prior_episodes, c(-Inf, 0, 1, 2, Inf), labels = c("0", "1", "2", "3+")),
+          year        = factor(index_year))]
+setorder(lmk, person_id, discharge_date)
+lmk[, cluster := rleid(person_id)]   # geepack needs each cluster's rows to be contiguous
+
+kbl(data.table(
+  step = c("index discharges, diabetes", "alive and not readmitted on day 7"),
+  n_index = c(nrow(pop), nrow(lmk)),
+  n_persons = c(uniqueN(pop$person_id), uniqueN(lmk$person_id))))
+```
+
+```{r}
+#| label: describe
+desc <- lmk[, .(index_discharges = .N, persons = uniqueN(person_id),
+               readmissions_8_30 = sum(y)),
+           by = .(exposure = fifelse(exposed == 1L, "contact on days 1-7", "no contact on days 1-7"))]
+desc[, risk_percent := round(100 * readmissions_8_30 / index_discharges, 2)]
+desc[readmissions_8_30 > 0 & readmissions_8_30 < threshold, risk_percent := NA_real_]
+kbl(suppress_small(desc, c("index_discharges", "persons", "readmissions_8_30"), threshold))
+```
+
+Index discharges per person: mean `r round(nrow(lmk) / uniqueN(lmk$person_id), 2)`, maximum `r max(lmk[, .N, by = person_id]$N)`.
+
+## Models
+
+```{r}
+#| label: models
+adj <- c("age_group", "sex", "los_group", "prior_group", "year",
+         paste0("prior_", c("alzhdmta", "chf", "chrnkidn", "cncr", "copd", "depressn",
+                            "ischmcht", "osteoprs", "ra_oa", "strketia")))
+rhs <- function(terms) paste(terms, collapse = " + ")
+f_gee_crude <- as.formula("y ~ exposed")
+f_gee_adj   <- as.formula(paste("y ~", rhs(c("exposed", adj))))
+f_cox_crude <- as.formula("Surv(time_lm, y) ~ exposed")
+f_cox_adj   <- as.formula(paste("Surv(time_lm, y) ~", rhs(c("exposed", adj))))
+
+gee_fit <- function(f, corstr) {
+  geeglm(f, family = binomial("logit"), data = lmk, id = cluster, corstr = corstr)
+}
+g_crude <- gee_fit(f_gee_crude, "exchangeable")
+g_adj   <- gee_fit(f_gee_adj,   "exchangeable")
+g_ind   <- gee_fit(f_gee_adj,   "independence")
+
+c_crude <- coxph(f_cox_crude, data = lmk, cluster = person_id, ties = "efron")
+c_adj   <- coxph(f_cox_adj,   data = lmk, cluster = person_id, ties = "efron")
+```
+
+```{r}
+#| label: estimates
+gee_row <- function(m, label) {
+  s <- coef(summary(m))["exposed", ]
+  data.table(model = label, measure = "OR", coef = s$Estimate, se = s$Std.err,
+             estimate = exp(s$Estimate),
+             lower = exp(s$Estimate - qnorm(0.975) * s$Std.err),
+             upper = exp(s$Estimate + qnorm(0.975) * s$Std.err),
+             p = s$`Pr(>|W|)`)
+}
+cox_row <- function(m, label) {
+  s <- summary(m)$coefficients["exposed", ]
+  ci <- summary(m)$conf.int["exposed", ]
+  data.table(model = label, measure = "HR", coef = s[["coef"]], se = s[["robust se"]],
+             estimate = ci[["exp(coef)"]], lower = ci[["lower .95"]], upper = ci[["upper .95"]],
+             p = s[["Pr(>|z|)"]])
+}
+est <- rbindlist(list(
+  gee_row(g_crude, "GEE exchangeable, crude"),
+  gee_row(g_adj,   "GEE exchangeable, adjusted"),
+  gee_row(g_ind,   "GEE independence, adjusted"),
+  cox_row(c_crude, "Cox robust, crude"),
+  cox_row(c_adj,   "Cox robust, adjusted")
+))
+est[, `:=`(n_index = nrow(lmk), n_persons = uniqueN(lmk$person_id), events = sum(lmk$y))]
+kbl(est[, .(model, measure, estimate, lower, upper, p)])
+fwrite(est, file.path(CONFIG$cohort_dir, "estimates_r.csv"))
+```
+
+Exchangeable working correlation (adjusted GEE): alpha = `r round(g_adj$geese$alpha, 4)`. Most persons contribute a single discharge (see the mean above), so exchangeable and independence estimates should be close.
+
+`estimates_r.csv` keeps the coefficients and standard errors on the log scale, for the comparison with the SAS port (PROC GENMOD with `REPEATED SUBJECT= / TYPE=EXCH`, PROC PHREG with `COVS(AGGREGATE)` and `TIES=EFRON`).
+
+## Proportional hazards
+
+```{r}
+#| label: ph-check
+zph <- cox.zph(c_adj)
+kbl(as.data.table(zph$table, keep.rownames = "term")[term %in% c("exposed", "GLOBAL")])
+```
+
+## Adjusted GEE, all terms
+
+```{r}
+#| label: gee-full
+full <- as.data.table(coef(summary(g_adj)), keep.rownames = "term")
+full[, `:=`(OR = exp(Estimate),
+            lower = exp(Estimate - qnorm(0.975) * Std.err),
+            upper = exp(Estimate + qnorm(0.975) * Std.err))]
+kbl(full[, .(term, OR, lower, upper, p = `Pr(>|W|)`)])
+```

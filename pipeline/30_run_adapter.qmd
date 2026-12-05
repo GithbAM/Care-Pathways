@@ -1,0 +1,31 @@
+---
+title: "Build the common model from DE-SynPUF"
+description: "Runs the adapter on the downloaded files and reports its quality-control log."
+---
+
+```{r}
+#| label: run-adapter
+res <- run_adapter_desynpuf(
+  raw_dir                 = CONFIG$raw_csv_dir,
+  out_dir                 = CONFIG$cm_dir,
+  sample                  = CONFIG$sample,
+  years                   = CONFIG$years,
+  keep_dx_prefixes        = CONFIG$keep_dx_prefixes,
+  include_carrier_line_dx = CONFIG$include_carrier_line_dx
+)
+```
+
+## Quality-control log
+
+```{r}
+#| label: qc-log
+knitr::kable(res$qc, format.args = list(big.mark = ","))
+```
+
+## Manifest
+
+```{r}
+#| label: manifest
+knitr::kable(res$manifest[, .(table, file = basename(file), n_rows, n_persons, date_range)],
+             format.args = list(big.mark = ","))
+```

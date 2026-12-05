@@ -1,0 +1,165 @@
+---
+title: "Download DE-SynPUF"
+description: "Downloads and extracts one CMS DE-SynPUF subsample, plus the CMS SAS read-in programs."
+---
+
+## Files and URLs
+
+```{r}
+#| label: urls
+options(timeout = max(3600, getOption("timeout")))  # carrier archives are large
+
+s <- CONFIG$sample
+dir.create(CONFIG$raw_zip_dir, recursive = TRUE, showWarnings = FALSE)
+dir.create(CONFIG$raw_csv_dir, recursive = TRUE, showWarnings = FALSE)
+
+cms_dl    <- "https://www.cms.gov/research-statistics-data-and-systems/downloadable-public-use-files/synpufs/downloads/"
+cms_alt   <- "https://www.cms.gov/research-statistics-data-and-systems/statistics-trends-and-reports/synpufs/downloads/"
+cms_files <- c("http://downloads.cms.gov/files/", "https://downloads.cms.gov/files/")
+
+# One entry per data file: the CSV name expected inside the archive (stem),
+# and the candidate URLs, tried in order.
+data_files <- list(
+  bene_2008 = list(
+    stem = sprintf("DE1_0_2008_Beneficiary_Summary_File_Sample_%d", s),
+    urls = sprintf("%sde1_0_2008_beneficiary_summary_file_sample_%d.zip", cms_dl, s)),
+  bene_2009 = list(
+    stem = sprintf("DE1_0_2009_Beneficiary_Summary_File_Sample_%d", s),
+    urls = sprintf("%sde1_0_2009_beneficiary_summary_file_sample_%d.zip", cms_dl, s)),
+  bene_2010 = list(
+    stem = sprintf("DE1_0_2010_Beneficiary_Summary_File_Sample_%d", s),
+    urls = sprintf("%sde1_0_2010_beneficiary_summary_file_sample_%d.zip", c(cms_dl, cms_alt), s)),
+  inpatient = list(
+    stem = sprintf("DE1_0_2008_to_2010_Inpatient_Claims_Sample_%d", s),
+    urls = sprintf("%sde1_0_2008_to_2010_inpatient_claims_sample_%d.zip", cms_dl, s)),
+  outpatient = list(
+    stem = sprintf("DE1_0_2008_to_2010_Outpatient_Claims_Sample_%d", s),
+    urls = sprintf("%sde1_0_2008_to_2010_outpatient_claims_sample_%d.zip", cms_dl, s)),
+  carrier_a = list(
+    stem = sprintf("DE1_0_2008_to_2010_Carrier_Claims_Sample_%dA", s),
+    urls = sprintf("%sDE1_0_2008_to_2010_Carrier_Claims_Sample_%dA.zip", cms_files, s)),
+  carrier_b = list(
+    stem = sprintf("DE1_0_2008_to_2010_Carrier_Claims_Sample_%dB", s),
+    urls = sprintf("%sDE1_0_2008_to_2010_Carrier_Claims_Sample_%dB.zip", cms_files, s)),
+  pde = list(
+    stem = sprintf("DE1_0_2008_to_2010_Prescription_Drug_Events_Sample_%d", s),
+    urls = sprintf("%sDE1_0_2008_to_2010_Prescription_Drug_Events_Sample_%d.zip", cms_files, s))
+)
+
+# CMS SAS read-in programs (same for every subsample), kept for the SAS port.
+sas_files <- list(
+  bene_sas       = paste0(cms_dl, "bene_sas.zip"),
+  carrier_sas    = paste0(cms_dl, "carrier_sas.zip"),
+  inpatient_sas  = "https://www.cms.gov/files/zip/de-10-inpatient-claims-sas-code.zip",
+  outpatient_sas = paste0(cms_dl, "outpatient_sas.zip"),
+  pde_sas        = paste0(cms_dl, "pde_sas.zip")
+)
+```
+
+## Download and extraction helpers
+
+```{r}
+#| label: helpers
+is_valid_zip <- function(path) {
+  if (!file.exists(path)) return(FALSE)
+  ok <- tryCatch(nrow(utils::unzip(path, list = TRUE)) > 0, error = function(e) FALSE)
+  isTRUE(ok)
+}
+
+# An archive placed by hand may carry the lower-case name used by the CMS URL
+# (e.g. de1_0_2010_beneficiary_summary_file_sample_1.zip): match case-insensitively.
+find_zip <- function(dir, stem) {
+  cand <- list.files(dir, pattern = paste0("^", stem, "\\.zip$"),
+                     ignore.case = TRUE, full.names = TRUE)
+  cand <- cand[vapply(cand, is_valid_zip, logical(1))]
+  if (length(cand)) cand[1] else file.path(dir, paste0(stem, ".zip"))
+}
+
+# Try each URL in turn; keep the first download that is a readable zip archive.
+fetch <- function(urls, dest) {
+  if (is_valid_zip(dest)) {
+    message("  already present: ", basename(dest))
+    return(TRUE)
+  }
+  for (u in urls) {
+    message("  trying ", u)
+    status <- tryCatch(
+      suppressWarnings(utils::download.file(u, dest, mode = "wb", quiet = TRUE)),
+      error = function(e) 1L
+    )
+    if (identical(as.integer(status), 0L) && is_valid_zip(dest)) return(TRUE)
+    if (file.exists(dest)) unlink(dest)   # HTML error page or partial file
+  }
+  FALSE
+}
+
+# Extract the CSV whose name matches the expected stem exactly.
+extract_csv <- function(zip, stem, exdir) {
+  inside <- utils::unzip(zip, list = TRUE)$Name
+  hit <- inside[grepl(paste0("^", stem, "\\.csv$"), basename(inside), ignore.case = TRUE)]
+  if (length(hit) != 1L) {
+    stop("Archive ", basename(zip), " does not contain ", stem, ".csv (found: ",
+         paste(basename(inside), collapse = ", "), "). Wrong subsample?")
+  }
+  target <- file.path(exdir, basename(hit))
+  if (file.exists(target)) {
+    message("  already extracted: ", basename(target))
+  } else {
+    utils::unzip(zip, files = hit, exdir = exdir, junkpaths = TRUE)
+    message("  extracted: ", basename(target))
+  }
+  target
+}
+```
+
+## Run
+
+```{r}
+#| label: download
+report <- data.frame(file = character(), status = character(), size_mb = numeric())
+
+for (nm in names(data_files)) {
+  f <- data_files[[nm]]
+  message("[", nm, "]")
+  zip <- find_zip(CONFIG$raw_zip_dir, f$stem)
+  ok <- fetch(f$urls, zip)
+  if (!ok) {
+    report <- rbind(report, data.frame(file = f$stem, status = "DOWNLOAD FAILED", size_mb = NA))
+    next
+  }
+  csv <- tryCatch(extract_csv(zip, f$stem, CONFIG$raw_csv_dir),
+                  error = function(e) { message("  ", conditionMessage(e)); NA_character_ })
+  report <- rbind(report, data.frame(
+    file    = f$stem,
+    status  = if (is.na(csv)) "EXTRACT FAILED" else "ok",
+    size_mb = if (is.na(csv)) NA else round(file.size(csv) / 1024^2, 1)
+  ))
+}
+
+if (isTRUE(CONFIG$download_cms_sas_code)) {
+  dir.create(CONFIG$raw_sas_dir, recursive = TRUE, showWarnings = FALSE)
+  for (nm in names(sas_files)) {
+    message("[", nm, "]")
+    zip <- file.path(CONFIG$raw_sas_dir, paste0(nm, ".zip"))
+    ok <- fetch(sas_files[[nm]], zip)
+    if (ok) utils::unzip(zip, exdir = file.path(CONFIG$raw_sas_dir, nm), overwrite = FALSE)
+    report <- rbind(report, data.frame(file = nm, status = if (ok) "ok" else "DOWNLOAD FAILED",
+                                       size_mb = NA))
+  }
+}
+```
+
+## Report
+
+```{r}
+#| label: report
+knitr::kable(report)
+```
+
+```{r}
+#| label: stop-on-failure
+failed <- report$status != "ok" & !grepl("_sas$", report$file)
+if (any(failed)) {
+  stop("Some data files could not be retrieved.")
+}
+```
