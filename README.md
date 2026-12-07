@@ -3,8 +3,6 @@
 **A transposable SAS/R pipeline for administrative health data**
 *Parcours de soins après une sortie d'institution : pipeline SAS/R transposable sur données médico-administratives*
 
-> **Scope.** A public methodological project, in progress, built on **synthetic** data. It demonstrates a workflow, not health findings: no real-data results, no SNDS authorisation, no access to British Columbia data. CMS describes the source files as having very limited inferential value.
-
 The project rehearses the work of an analyst on administrative health data, from raw claims to a documented cohort and to models for repeated events, in **R and SAS**, with the two implementations checked against each other. The analysis design follows studies of opioid agonist treatment after release from correctional facilities in British Columbia (Palis *et al.*, 2022): an exit from an institution as the unit of analysis, an exposure in a short window after it, outcomes counted afterwards, and several exits per person. Here, the exit is a hospital discharge.
 
 **Methods note:** [`methods_note.pdf`](methods_note.pdf)
@@ -112,7 +110,7 @@ sas/                                   SAS port (setup, import, cohort, models)
 
 ## En bref (français)
 
-Projet méthodologique public, en cours de mise en œuvre, sur données synthétiques : de factures Medicare brutes à une cohorte documentée de sorties d'hospitalisation, puis à l'analyse d'événements répétés (GEE, Cox), en R et en SAS avec des résultats identiques. Le modèle commun est indépendant de la source : la prochaine étape est un adaptateur pour les données synthétiques du SNDS (DCIR, PMSI), avec les définitions de cas de Santé publique France et de la cartographie de l'Assurance maladie.
+Projet méthodologique, en cours de mise en œuvre, sur des données synthétiques : de factures Medicare brutes à une cohorte documentée de sorties d'hospitalisation, puis à l'analyse d'événements répétés (GEE, Cox), en R et en SAS avec des résultats identiques. Le modèle commun est indépendant de la source : la prochaine étape est un adaptateur pour les données synthétiques du SNDS (DCIR, PMSI), avec les définitions de cas de Santé publique France et de la cartographie de l'Assurance maladie.
 
 ---
 
